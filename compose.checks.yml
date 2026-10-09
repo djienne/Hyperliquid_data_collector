@@ -1,0 +1,43 @@
+name: hyperliquid-central-checks
+services:
+  cartea:
+    build:
+      context: ../Cartea-Jaimungal_MARKET_MAKING_FREQTRADE
+      dockerfile: rust_live/Dockerfile
+      target: central-checks
+    image: hl-central-check-cartea:local
+  xemmbot:
+    build:
+      context: ../XEMM/CROSS_EXCHANGE_MARKET_MAKING_LIGHTER_ASTER/LIGHTER_ASTER_BOT
+      target: central-checks
+      additional_contexts:
+        fixtures: ../XEMM/CROSS_EXCHANGE_MARKET_MAKING_LIGHTER_ASTER/tests/fixtures
+        signers: ../XEMM/CROSS_EXCHANGE_MARKET_MAKING_LIGHTER_ASTER/LIGHTER_ASTER_BOT/signers
+    image: hl-central-check-xemm:local
+  bellman:
+    build:
+      context: ../bellman_ford
+      target: central-checks
+    image: hl-central-check-bellman:local
+  legacy-storage:
+    image: hyperliquid_data-hl-collector
+    user: root
+    working_dir: /work
+    volumes:
+      - ../Cartea-Jaimungal_MARKET_MAKING_FREQTRADE:/work:ro
+    entrypoint: [sh, -c]
+    command: ["pip install --quiet --timeout 60 pytest && python -m pytest -p no:cacheprovider -q tests/test_collector_storage.py tests/test_collector_fast.py"]
+  avellaneda:
+    image: ft-avellaneda_market_making_freqtrade:2025.10
+    entrypoint: [python, /freqtrade/scripts/check_pipeline.py]
+    environment:
+      PYTHONPATH: /opt/hl-reader:/freqtrade/scripts
+    volumes:
+      - ../AVELLANEDA_MARKET_MAKING_FREQTRADE/scripts:/freqtrade/scripts:ro
+      - ../AVELLANEDA_MARKET_MAKING_FREQTRADE/HL_data_collector:/freqtrade/HL_data_collector:ro
+      - ../AVELLANEDA_MARKET_MAKING_FREQTRADE/user_data:/freqtrade/user_data:ro
+      - ./hub:/opt/hl-reader:ro
+  delta:
+    build: ../DELTA_NEUTRAL/DELTA_NEUTRAL_HYPERLIQUID_PERP_SPOT
+    image: hl-central-check-delta:local
+    entrypoint: [npm, test]

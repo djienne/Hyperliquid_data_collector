@@ -1,0 +1,44 @@
+services:
+  hub:
+    cpus: 2
+    build: ./hub
+    image: hyperliquid-data-hub:local
+    container_name: hyperliquid-data-hub
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 1g
+    environment:
+      HUB_RATE_POLICY: /app/rate-policy.json
+      # ~40 threads (publish pool, asyncio.to_thread workers, pyarrow) each grew a glibc
+      # arena: ~530 MB of 45-96 MB anonymous regions at 1 GiB RSS (2026-10-09).
+      MALLOC_ARENA_MAX: "2"
+      # pyarrow's default mimalloc pool kept freed memory (RSS 316 -> 774 MiB in 16 h); the
+      # system pool + malloc_trim in storage.py stayed flat in an offline replay (2026-10-09).
+      ARROW_DEFAULT_MEMORY_POOL: system
+    ports: ["127.0.0.1:8766:8766"]
+    # Direct queries succeeded when Docker Desktop's host forwarder returned
+    # intermittent name-resolution failures. This changes only this service.
+    dns: [8.8.8.8, 1.1.1.1]
+    volumes:
+      - ./data/hub:/data
+      - ./hub/hub.json:/app/hub.json:ro
+      - ../HELPERS/rate_limits/rate_limit_policy.json:/app/rate-policy.json:ro
+    networks: [market-data]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+  hub-check:
+    image: hyperliquid-data-hub:local
+    profiles: [tools]
+    entrypoint: [python, -m, unittest, discover, -s, tests, -v]
+    volumes:
+      - ./hub:/app:ro
+      - ./data/hub-checks:/checks
+      - ./data/hub:/data:ro
+    networks: [market-data]
+    environment:
+      TMPDIR: /checks
+networks:
+  market-data:
+    name: hyperliquid-market-data

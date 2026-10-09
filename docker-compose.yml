@@ -1,8 +1,8 @@
 # All Hyperliquid data collection, in one file.
 #
-# Four collectors used to live in three different projects, each with its own compose
-# file and its own data directory. They are now operated from here and all write under
-# ./data. See README.md for what each one collects and who reads it.
+# The hub is the only active tick archive writer. HYPE and xyz candles are separate
+# products. Legacy tick writers remain behind the legacy-archive profile; their
+# historical directories are frozen. See README.md for paths and cutover evidence.
 #
 #   docker compose up -d --build          # start everything
 #   docker compose logs -f <service>      # watch one
@@ -13,6 +13,9 @@
 # repo's src/ tree, and hl-collector needs its sibling scripts/ - so their build context
 # points out of this folder rather than the code being copied in. Only their compose
 # definition lives here. The other two collectors were moved in wholesale.
+include:
+  - compose.hub.yml
+
 services:
 
   # ---------------------------------------------------------------------------
@@ -20,6 +23,9 @@ services:
   # Moved from freqtrade/hyperliquid_ohlcv_collector.
   # ---------------------------------------------------------------------------
   hyperliquid-ohlcv-collector:
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
     build: ./ohlcv_collector
     container_name: hyperliquid-ohlcv-collector
     restart: unless-stopped
@@ -123,16 +129,17 @@ services:
   # Self-contained image - no Rust, no conda, no passivbot SDK.
   # ---------------------------------------------------------------------------
   hl-l2-collector:
+    profiles: [legacy-archive]
     build: ./l2_collector
     image: hl-l2-collector
     container_name: hl-l2-collector
     restart: unless-stopped
-    network_mode: bridge
+    networks: [default, market-data]
     working_dir: /app
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONUTF8=1
-      - HL_WS_URL=wss://api.hyperliquid.xyz/ws
+      - HL_WS_URL=ws://hyperliquid-data-hub:8766/ws?consumer=legacy-sp500
       - COIN=xyz:SP500
       - MAX_LEVELS=20
       - DATA_DIR=/app/data
@@ -178,11 +185,13 @@ services:
   # junctions (Cartea-Jaimungal.../scripts/HL_data), so renaming it would break
   # every reader for cosmetic gain.
   hl-collector:
+    profiles: [legacy-archive]
     build:
       context: ../Cartea-Jaimungal_MARKET_MAKING_FREQTRADE/scripts
       dockerfile: Dockerfile
     container_name: hl-collector
     restart: unless-stopped
+    networks: [default, market-data]
     # Liveness that means "data is landing", not "the process exists". The
     # os._exit(1) path below covers a dead or quiet socket, but a wedged
     # process still holding the socket, or writes failing silently, leave the
@@ -205,15 +214,16 @@ services:
       retries: 3
       start_period: 300s
     labels:
-      - autoheal=true
+      - autoheal=false
     environment:
+      HL_PUBLIC_HTTP: http://hyperliquid-data-hub:8766
       # CASHCAT is deliberately absent: it has its own container below
       # (hl-cashcat-collector) because it needs a far longer retention. The two
       # services must never both list a symbol -- see that comment block.
       SYMBOLS: ${SYMBOLS:-ETH,ACE,CHIP,PENGU,NIL,PAXG}
       # Thirty days for chronological parameter comparisons; older shards are
       # compacted hourly. CASHCAT remains in its separate 60-day collector.
-      RETENTION_MINUTES: ${RETENTION_MINUTES:-43200}
+      RETENTION_MINUTES: "0"  # Preserve legacy evidence during the bounded comparison.
       OUTPUT_DIR: ${OUTPUT_DIR:-HL_data}
       ORDERBOOK_DEPTH: ${ORDERBOOK_DEPTH:-20}
       # Restart/reconnect if no data arrives for this many seconds
@@ -239,11 +249,13 @@ services:
   # trade counts and fitted arrival rates. A symbol must belong to only one.
   # ---------------------------------------------------------------------------
   hl-cashcat-collector:
+    profiles: [legacy-archive]
     build:
       context: ../Cartea-Jaimungal_MARKET_MAKING_FREQTRADE/scripts
       dockerfile: Dockerfile
     container_name: hl-cashcat-collector
     restart: unless-stopped
+    networks: [default, market-data]
     # Liveness that means "data is landing", not "the process exists". The
     # os._exit(1) path below covers a dead or quiet socket, but a wedged
     # process still holding the socket, or writes failing silently, leave the
@@ -266,15 +278,16 @@ services:
       retries: 3
       start_period: 300s
     labels:
-      - autoheal=true
+      - autoheal=false
     environment:
+      HL_PUBLIC_HTTP: http://hyperliquid-data-hub:8766
       SYMBOLS: CASHCAT
       # 60 days (raised from 30 on 2026-09-11). Affordable only because
       # compaction merges an hour of shards into one file, and because both
       # readers select shards by the flush timestamp in the filename rather
       # than stat()ing every file on disk (2026-08-17) -- read cost tracks
       # the window asked for, not retention.
-      RETENTION_MINUTES: ${CASHCAT_RETENTION_MINUTES:-86400}
+      RETENTION_MINUTES: "0"  # The canonical hub owns the 90-day retention policy.
       OUTPUT_DIR: ${OUTPUT_DIR:-HL_data}
       ORDERBOOK_DEPTH: ${ORDERBOOK_DEPTH:-20}
       # Restart/reconnect if no data arrives for this many seconds

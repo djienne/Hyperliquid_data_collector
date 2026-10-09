@@ -1,150 +1,164 @@
-# Hyperliquid data collection
+# Shared Hyperliquid market data
 
-The shared Hyperliquid collectors are operated from here, with one Compose file and
-data root. Individual experiments may also keep isolated captures.
+`hub/` owns the public WebSocket feeds used by the local research bots. It collects
+each used instrument once per stream: **fast L2 (up to 5 levels), slow L2 (up to
+20), BBO, trades and asset context**. Separate upstream connections identify the
+book modes; responses do not identify the requested mode. Instrument definitions
+and settled funding are also archived. Coverage includes native perps, spot and
+HIP-3. No credentials or orders.
 
-```bash
-docker compose up -d --build      # start all five collectors
-docker compose logs -f <service>  # watch one
-docker compose down               # stop all five
-python inventory.py               # what is collected, where it lands, is it fresh
+The collection list is stable: `continuous_collection` retains previously selected
+markets in the persisted `archive` registration when a screener rotates its list.
+On 2026-10-09 this was seeded with all 130 previously captured instruments. New
+registrations can add markets, but removing one from a bot no longer stops its
+history. The existing limit is 160 instruments / 800 subscriptions; exceeding it
+fails explicitly. Delisted or unwanted markets must be retired deliberately from
+both `hub.json` and `data/hub/registry.json` with capture stopped. Old gaps remain.
+
+## Operations
+
+```powershell
+docker compose up -d --build hub
+docker compose logs --tail 50 hub
+docker compose -f compose.hub.yml exec -T hub python verify.py --probe-seconds 35
+docker compose -f compose.hub.yml run --rm --no-deps hub-check
 ```
 
-> **This repository is not self-contained.** Three of the five services build from
-> sibling checkouts that live next to this folder, not inside it (see
-> [Where the code lives](#where-the-code-lives)). A fresh clone builds
-> `hyperliquid-ohlcv-collector` and `hl-l2-collector`; the other three need those
-> siblings present. Start with `docker compose up -d --build hl-l2-collector` if you
-> only want something that works out of the box.
+Default Compose includes `compose.hub.yml`, so fleet startup starts the hub before
+consumers. Its network is `hyperliquid-market-data`; host access is restricted to
+`127.0.0.1:8766`. CPU and REST allocations are in the central `../HELPERS/`
+policies. Builds and checks run through Compose.
 
-## What runs
-
-| service | dex | collects | writes to |
-|---|---|---|---|
-| `hyperliquid-ohlcv-collector` | `hyperliquid` | HYPE 1m candles + Hydromancer/archive raw L2 history | `data/hype_ohlcv_1m/` |
-| `hl-xyz-sp500-collector` | `xyz` (HIP-3) | SP500 + NVDA 1m candles | `data/xyz_ohlcv_1m/` |
-| `hl-l2-collector` | `xyz` (HIP-3) | SP500 fast L2 snapshots | `data/xyz_l2/` |
-| `hl-collector` | `hyperliquid` | ETH, ACE, CHIP, PENGU, NIL, PAXG fast books / BBO / executed trades / asset context | `data/eth_mm/` |
-| `hl-cashcat-collector` | `hyperliquid` | CASHCAT only, long retention (`CASHCAT_RETENTION_MINUTES`) | `data/eth_mm/` |
-
-Poll cadence: HYPE every 12h, SP500/NVDA every 6h (the public `candleSnapshot` API only
-retains ~3.4 days of 1m candles, so 6h leaves ~13 missed polls of headroom). The three
-L2/MM collectors are continuous WebSocket streams.
-
-**`hl-collector` and `hl-cashcat-collector` write into the same directory, so their
-`SYMBOLS` lists must stay disjoint.** They are two containers only because CASHCAT is kept
-far longer (`CASHCAT_RETENTION_MINUTES` in the compose file is the single place that value
-is set) while the general collector keeps 30 days. If a symbol appears in both lists every
-one of its trades lands on disk twice, which silently doubles `n_trades` and the fitted
-arrival rate for anything reading that dataset. This happened on 2026-08-16 and is what
-the split is designed to prevent. `inventory.py` prints the shared-directory warning.
-
-All three L2 collectors subscribe with `fast: true` and save every received snapshot.
-A 2026-10-01 ETH probe measured a median 0.54 s interval and **five actual levels per
-side**, compared with 5.51 s and 20 levels in normal mode. Adding `nLevels: 20` did
-not increase fast-feed depth. `ORDERBOOK_DEPTH=20` / `MAX_LEVELS=20` are storage
-ceilings, not a promise of 20 supplied levels; absent deeper levels remain missing.
-
-For A–S research, `data/eth_mm/<COIN>/` stores `orderbooks/`, `prices/`, `trades/` and
-`asset_ctx/`. Books and trades preserve exchange and receipt timestamps; trades include
-price, size, aggressor side and trade ID. Asset contexts include mark/oracle prices and
-predicted funding. The Avellaneda experiment additionally records market metadata,
-settled funding and parameter snapshots in its own `runtime/paper/` archive. These
-captures support later volatility/intensity estimation and chronological parameter
-comparisons; public trades cannot establish a live order's queue position.
-
-## Where the code lives
-
-Two collectors live in this repository. Three build from sibling checkouts and only their
-compose definition lives here, because their code imports trees this repo does not contain:
-
-| service | code | in this repo? |
+| Consumer | Shared public input | History |
 |---|---|---|
-| `hl-l2-collector` | `l2_collector/` | yes, vendored |
-| `hyperliquid-ohlcv-collector` | `ohlcv_collector/` | yes, as a git submodule of [download_hyperliquid_ohlcv_data](https://github.com/djienne/download_hyperliquid_ohlcv_data) |
-| `hl-xyz-sp500-collector` | `../passivbot_Hyperliquid_SP500` | no — it is `src/tools/hyperliquid_ohlcv_collector.py` and imports that repo's `src/` tree |
-| `hl-collector` | `../Cartea-Jaimungal_MARKET_MAKING_FREQTRADE/scripts` | no — its siblings (`estimator_common.py`, `validate_hl_data.py`) read the same data |
-| `hl-cashcat-collector` | same as `hl-collector` | no — identical image, different `SYMBOLS` and retention |
+| CASHCAT grid | `HL_PUBLIC_WS`, `cashcat-grid` | Rust cj-data projects canonical payloads into existing calibration/replay parsers |
+| Avellaneda paper | Parameter service reads the canonical archive | Shared Python hl_reader projects only the columns requested by the estimator |
+| XEMM screener | `HL_PUBLIC_WS`, `xemm-screener` | Derived opportunity windows; header labels consumer arrival timing |
+| XEMM HYPE-HL / HYPE-LH paper | `HL_PUBLIC_WS`, `xemm-hl` / `xemm-lh` | Existing simulation state and journals retained |
+| Bellman spot paper | `HL_PUBLIC_WS`, `bellman-spot` | Format-6 journals reference central events; HL_ARCHIVE_HTTP hydrates replay |
+| Delta-neutral paper | `HL_PUBLIC_HTTP`; WS and public L2 fallback use hub | Existing paper ledger retained |
 
-Clone with `--recurse-submodules`, or run `git submodule update --init` afterwards, to get
-`ohlcv_collector/`.
+Private connections and order routes retain their behavior. Armed live tools
+are not started by migration. Bellman's separately armed live observer still
+uses its own mixed public/account connection; it is not a running collector.
+The XEMM Aster/Lighter recorder collects other venues and remains independent.
 
-## Who reads the data, and the junctions that keep them working
+## Archive contract
 
-The datasets moved, but roughly 25 consumer files still refer to the old paths. Each old
-path is now a **directory junction** into `data/`, so nothing had to be edited. This mirrors
-what was already done for Lighter (`passivbot_lighter_sp500\caches\ohlcv\lighter\1m` →
-`lighter_ohlcv_collector\data\ohlcvs_lighter`).
+Data: `data/hub/events/<URL-encoded coin>/<stream>/<UTC date>/<hour>/`.
+Parquet rows contain a stable event_id (session:sequence), exact native payload,
+exchange milliseconds when supplied, collector UTC/monotonic nanoseconds, and a
+historical-trade flag. Nanosecond storage resolution does not imply nanosecond
+clock accuracy. Consumers retain their own arrival clocks.
 
-| old path (still used by consumers) | junction target |
+New canonical data has **90-day retention**, with a **30 GB free-space reserve on
+C:**. Retention fills forward; it cannot recreate missing historical books.
+Capacity acceptance projects a completed UTC day's volume over 90 days with 50%
+headroom. If it does not fit, acceptance fails; retention is never silently
+shortened. At the reserve, capture stops visibly.
+
+- Live: `ws://hyperliquid-data-hub:8766/ws?consumer=<name>` accepts native public
+  subscribe/unsubscribe/ping. `method=register, coins=[...]` replaces a consumer's
+  instrument declaration. Native frames carry an additional `_hub` reference and
+  original clocks. Cached books retain their clocks. No direct-feed fallback.
+- History: mount `data/hub` read-only. `hub/hl_reader.py` projects legacy research
+  columns in memory, including separate `orderbooks_slow`. Rust cj-data similarly
+  accepts a canonical root. No permanent compatibility dataset is written.
+- Replay: `/events?partition=...&minute_ns=...` resolves Parquet and pending spool.
+  Bellman fails explicitly on unavailable/expired references. Preserve referenced
+  partitions before 90 days if longer replay is needed. Old full-payload journals
+  still replay normally.
+- `/health` and `data/hub/health.json` expose stream freshness, acknowledgements,
+  generations, writer errors, pending bytes and durable/published watermarks.
+  `/book` coalesces public REST L2 requests within the shared fleet allocation and
+  archives the result.
+
+## Writes and gaps
+
+One process holds the writer lock. A bounded queue feeds a temporary WAL, normally
+fsynced once per second. Immediate live delivery may precede this watermark:
+abrupt power loss can lose that uncommitted tail. Unclean-session markers record
+the uncertainty. Complete WAL lines survive restart; torn tails remain evidence.
+
+Failed appends retain their batch. Reserve exhaustion, writer failure, queue
+overflow or upstream disconnect invalidates the feed. Slow clients disconnect
+instead of silently losing frames. Sealed WAL files remain until deterministic
+Parquet outputs and checkpoints are durably published. Publication uses fsync,
+readback validation and atomic rename; retry is idempotent. Compaction validates
+every input and output before deleting sources. Readers deduplicate the brief
+overlap of compacted output and sources.
+
+Gaps are archived under `_system/gaps`; health samples and source/session manifests
+preserve provenance. BBO or trades can legitimately be quiet; both periodic book
+streams determine continuous coverage. Later snapshots cannot backfill missing
+books, and reconnect history is not new trade flow.
+
+## Acceptance status
+
+**2026-10-02:** all targeted paper WebSocket inputs use the hub. Discovery currently
+selects 98 instruments / 490 subscriptions. A 35-second local probe passed with
+p99 **2.41 ms** (72 samples). A real 45-second Bellman format-6 recording passed
+`replay --verify`. These are engineering checks, not trading-performance evidence.
+
+**2026-10-09:** archive acceptance permits individual fast/slow book gaps of up to
+**30 minutes (1,800 seconds), inclusive**, as approved by the user. This tolerance
+is recorded in each new daily audit. Live-feed freshness and the other checks
+retain their existing limits; absent data and duplicate event IDs still fail.
+
+The daily auditor uses the instrument declarations archived on the day being
+checked, not today's list. Every instrument declared that day must conservatively
+pass the entire day. Missing historical declarations fail the check. On October 6,
+all **91 instruments / 182 book streams** passed: worst gap **56.25 seconds**, no
+duplicate event IDs. Later additions are not evidence of missing earlier capture.
+October 8 still has real connectivity gaps above the approved 30-minute limit.
+
+**Archive cutover completed 2026-10-09.** CASHCAT and Avellaneda now mount
+`data/hub` read-only. Both real calibrators passed; Avellaneda required a reader
+fix to honor its top-of-book column selection within its 512 MB limit. The four
+legacy tick writers are stopped and excluded from default startup by profiles.
+The grid resumed its existing 22-account run; no paper state or history was reset.
+Evidence is in `data/acceptance-2026-10-06/` and
+`data/centralization-complete.json`.
+
+The storage inventory at cutover measured **17.28 GB** in the canonical archive
+and **4.29 GB** across the now-frozen `eth_mm`, `xyz_l2` and Avellaneda paper
+archives. These older datasets are retained as historical evidence, not copied
+into new paths. Junctions are aliases, not extra copies. Candles and derived bot
+journals remain separate products. `inventory.py` flags a retired writer if it
+is accidentally restarted.
+
+```powershell
+# Read-only: refuses an unfinished UTC day.
+.\Finalize-Centralization.ps1 -Date 2026-10-02 -CheckOnly
+# Wait for full-day coverage/capacity/latency and both actual calibrators.
+.\Finalize-Centralization.ps1 -Watch
+```
+
+The finalizer changes default reader mounts only after all checks pass, restarts
+only the paper grid/parameter service, stops four bridges and puts them behind
+`legacy-archive` profiles. It backs up Compose files and writes
+`data/centralization-complete.json`. It never deletes old data or resets accounts.
+Failures are recorded in `data/acceptance-<date>/` and
+`data/centralization-pending.txt`. The watcher tries each completed day after
+00:05 UTC; restart it after a host reboot if cutover remains pending.
+
+## Existing candles and historical data
+
+HYPE one-minute candles (12-hour polling) and xyz SP500/NVDA candles (6-hour polling)
+remain here: they are a different product from the tick archive. The xyz candle
+service builds from sibling passivbot_SP500; retired MM bridges build from
+sibling Cartea scripts. Hub source and its image build live here; deployment also
+mounts the fleet rate policy. Initialize the candle submodule
+with `git submodule update --init` after cloning.
+
+| Existing junction | Historical target |
 |---|---|
-| `passivbot_Hyperliquid_SP500\caches\ohlcv\hyperliquid\1m` | `data\xyz_ohlcv_1m` |
-| `passivbot_Hyperliquid_SP500\l2_collector\data` | `data\xyz_l2` |
-| `Cartea-Jaimungal_MARKET_MAKING_FREQTRADE\scripts\HL_data` | `data\eth_mm` |
-| `hyperliquid_ohlcv_collector\data` | `data\hype_ohlcv_1m` |
+| Cartea-Jaimungal_MARKET_MAKING_FREQTRADE/scripts/HL_data | data/eth_mm |
+| passivbot_Hyperliquid_SP500/l2_collector/data | data/xyz_l2 |
+| passivbot_Hyperliquid_SP500/caches/ohlcv/hyperliquid/1m | data/xyz_ohlcv_1m |
+| hyperliquid_ohlcv_collector/data | data/hype_ohlcv_1m |
 
-Main consumers: `passivbot_Hyperliquid_SP500/src/{backtest,walkforward,hlcv_preparation,config_utils}.py`
-and `src/tools/daily_npy.py` for the SP500 candles; `Market_Making.py`, `get_kappa.py`,
-`get_lambda.py`, `get_epsilon.py`, `estimator_common.py`, `run_safety_gates.py` and
-`validate_hl_data.py` for the ETH data.
-
-**Do not delete a junction and replace it with a real folder** — the consumer will silently
-read an empty directory instead of failing. `inventory.py` checks for exactly this.
-
-## Gaps in the stream, and what they are
-
-Hyperliquid expires a websocket session every few hours and sends a close frame. The SDK
-logs it and its manager thread exits; nothing in the SDK reconnects. Until 2026-08-19 the
-only recovery in the two MM collectors was the inactivity watchdog, which is time-based, so
-every routine expiry cost a full `INACTIVITY_TIMEOUT_SEC` (180 s) of missing data. They now
-also watch the socket itself and reconnect within ~10 s, with `WS_HEALTH_GRACE_SEC`
-(default 20 s) suppressing the check right after a connect so a slow handshake is not read
-as a failure.
-
-Measured on 61.2 h of CASHCAT before the fix: 29 gaps over 60 s totalling 91.5 min, of which
-20 were 3.1-3.5 min on a clockwork ~3 h cadence — 71% of all missing data, and exactly the
-watchdog timeout plus a reconnect.
-
-**A silent price stream is not the same as an outage.** On an illiquid coin the best bid and
-offer can sit unchanged for minutes while the collector is perfectly healthy. Of those
-91.5 min, only 43.2 min were the collector actually down; the other 48.3 min had trades and
-book updates arriving normally. Anything that divides by elapsed time — an arrival rate, a
-realized variance — has to ask the union of the streams whether data was being received, not
-the price stream alone.
-
-## Naming wart worth knowing
-
-The SP500 collector writes to a container path called `caches/ohlcv/**hyperliquid**/1m`
-even though the dex is `xyz`. That name is hardcoded in passivbot's `backtest.py`,
-`hlcv_preparation.py`, `config_utils.py`, its configs and its tests, so renaming it is a
-much larger change than it looks. The host-side name `data/xyz_ohlcv_1m` says what it
-actually is.
-
-## The S3 archive is gone — deep history can no longer be backfilled
-
-The AWS account behind the Hydromancer Reservoir / `hyperliquid-archive` credentials was
-closed on 2026-08-16, so every S3-backed source is permanently unavailable. The newest raw
-archive file dates from **2026-07-27**, which is when the keys stopped working.
-
-What this means in practice:
-
-- `ENABLE_HYDROMANCER_CANDLES`, `ENABLE_HYDROMANCER_L2` and `ENABLE_HYPERLIQUID_ARCHIVE_L2`
-  are set to `0`. With all three off, `historical_backfill()` returns immediately and no S3
-  request is made, so the 12h cycle no longer spends minutes collecting 403s.
-- The former `aws.env` was renamed out of the way and is no longer referenced by the compose
-  file. It is untracked and matched by `.gitignore`, so it is not in this repository.
-- **The hole audit the SP500 collector prints each cycle is now unfixable.** It recommends
-  `passivbot_Hyperliquid_SP500/src/tools/hyperliquid_archive_downloader.py`, which reads the
-  same dead bucket. Those gaps (14 days for SP500, 80 for NVDA, including `2026-08-10:567m`)
-  are permanent unless a new archive source is found. Treat that warning as informational.
-- Everything still collected here comes from **public, credential-free** endpoints: the
-  `candleSnapshot` REST API and the public WebSocket feeds.
-
-Re-enabling is one edit away — set those three flags back to `1` and restore an `env_file` —
-if an archive account ever exists again.
-
-## Related but not here
-
-`AVELLANEDA_MARKET_MAKING_FREQTRADE` runs an independent PAXG/ETH collector under
-`runtime/paper/market-data/`. Its files do not share this collector's output directory.
-Collection for other venues is operated from their own projects.
+Do not replace junctions with ordinary folders. `inventory.py` reports active
+writers and retained junctions; use `verify.py` for hub health. Old S3/Hydromancer sources remain
+disabled after the AWS account closed. Their missing history cannot be recovered
+through the public candle tail.

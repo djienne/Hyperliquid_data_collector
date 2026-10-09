@@ -26,20 +26,15 @@ DATA = ROOT / "data"
 
 # service -> (dataset dir, dex, what it collects)
 #
-# This is many-to-one, not one-to-one: hl-collector and hl-cashcat-collector both
-# write into eth_mm. They are split because CASHCAT needs a long retention
-# (CASHCAT_RETENTION_MINUTES in docker-compose.yml) and the
-# other symbols keep 30 days, and they carry DISJOINT symbol lists on purpose -- two
-# collectors on the same symbol in the same directory double every trade on disk
-# (2026-08-16). The report below therefore scans each dataset once and shares the
-# figures across the services that write it, so a shared dir is not counted twice.
+# Active writers only. Legacy tick directories are frozen history, not datasets
+# that should keep advancing. A restarted legacy writer is an ownership error.
 COLLECTORS = {
+    "hyperliquid-data-hub":        ("hub",           "all used",    "fast/slow books, BBO, trades, context (90d)"),
     "hyperliquid-ohlcv-collector": ("hype_ohlcv_1m", "hyperliquid", "HYPE 1m candles + archive"),
     "hl-xyz-sp500-collector":      ("xyz_ohlcv_1m",  "xyz",         "SP500 + NVDA 1m candles"),
-    "hl-l2-collector":             ("xyz_l2",        "xyz",         "SP500 fast L2 (currently 5 levels)"),
-    "hl-collector":                ("eth_mm",        "hyperliquid", "ETH/ACE/CHIP/PENGU/NIL/PAXG books/trades/context (30d)"),
-    "hl-cashcat-collector":        ("eth_mm",        "hyperliquid", "CASHCAT books/trades/context (60d retention)"),
 }
+RETIRED_WRITERS = ('hl-collector', 'hl-cashcat-collector', 'hl-l2-collector',
+                   'avellaneda-paper-hl-collector-1')
 
 # old consumer path (relative to the freqtrade root) -> dataset it must point at
 JUNCTIONS = {
@@ -95,6 +90,9 @@ def main() -> None:
 
     containers = running_containers()
     problems = []
+    for name in RETIRED_WRITERS:
+        if containers.get(name, '').startswith('Up'):
+            problems.append(f'Redundant archive writer restarted after cutover: {name}')
 
     # More than one service can write the same dataset dir (hl-collector and
     # hl-cashcat-collector both write eth_mm), so scan each dataset once and reuse
