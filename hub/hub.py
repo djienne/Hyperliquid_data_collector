@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
@@ -44,6 +45,31 @@ def info(payload):
         return json.load(response)
 
 
+# Received-clock span of the complete lines already read from each spool file,
+# keyed by path minus suffix so a .wal keeps its parsed prefix when renamed .sealed. A file
+# whose span misses the requested minute is not read again: re-reading the whole
+# ~35 MB spool on every request (~0.2-0.3 s) made a consumer's multi-day recovery
+# take ~40 h. Valid because the spool only appends (a failed append is rolled back
+# and retried with identical bytes). Spans come from the rows themselves, not file
+# names, since historical and queued rows can predate the file.
+SPOOL_SPANS = {}
+SPOOL_LOCK = threading.Lock()
+
+
+def spool_span(spool):
+    key = spool.with_suffix('')
+    offset, low, high = SPOOL_SPANS.get(key, (0, None, None))
+    with spool.open('rb') as handle:
+        handle.seek(offset)
+        tail = handle.read()
+    tail = tail[:tail.rfind(b'\n') + 1]
+    for line in tail.splitlines():
+        at = json.loads(line)['received_ns']
+        low, high = (at, at) if low is None else (min(low, at), max(high, at))
+    SPOOL_SPANS[key] = offset + len(tail), low, high
+    return low, high
+
+
 def replay_partition(root, relative, minute_ns):
     import pyarrow.parquet as pq
     from storage import unique_rows
@@ -52,13 +78,24 @@ def replay_partition(root, relative, minute_ns):
         raise ValueError('Archive partition unavailable or expired')
     rows = []
     for part in sorted(path.glob('*.parquet')):
-        rows.extend(r for r in pq.ParquetFile(part).read().to_pylist()
-                    if minute_ns <= r['received_ns'] < minute_ns + 60_000_000_000)
+        # Filter in Arrow: converting the whole hour to Python rows per minute cost ~60x.
+        rows.extend(pq.read_table(part, filters=[('received_ns', '>=', minute_ns),
+                                                 ('received_ns', '<', minute_ns + 60_000_000_000)]).to_pylist())
     # Recovery of a just-stopped consumer may need the synced minute still in
     # the temporary spool. Ignore a partial final line, never invent its payload.
-    for spool in sorted((Path(root) / 'spool').glob('*')):
-        if spool.suffix not in ('.wal', '.sealed'):
-            continue
+    with SPOOL_LOCK:
+        spools = [p for p in sorted((Path(root) / 'spool').glob('*')) if p.suffix in ('.wal', '.sealed')]
+        for key in set(SPOOL_SPANS) - {p.with_suffix('') for p in spools}:
+            del SPOOL_SPANS[key]  # archived
+        relevant = []
+        for spool in spools:
+            try:
+                low, high = spool_span(spool)
+            except FileNotFoundError:
+                continue
+            if low is not None and low < minute_ns + 60_000_000_000 and high >= minute_ns:
+                relevant.append(spool)
+    for spool in relevant:
         try:
             raw = spool.read_bytes()
         except FileNotFoundError:
