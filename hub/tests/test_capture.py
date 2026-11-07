@@ -1,7 +1,9 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -184,6 +186,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(self.tmp.name, reserve_bytes=0)
         self.hub = Hub(self.tmp.name, {'coins': ['ETH']}, self.store)
+        loop = asyncio.get_running_loop()  # as in Hub.run(); delivery needs store.start()
+        self.store.on_durable = lambda batch: loop.call_soon_threadsafe(self.hub.deliver, batch)
 
     async def asyncTearDown(self):
         self.store.close()
@@ -205,7 +209,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.store.max_pending = 64 << 20
         self.store.spool_error = None
         self.hub.drain_gaps()
-        row, _ = self.store.queue.get_nowait()
+        row = self.store.queue.get_nowait()[0]
         self.assertEqual(json.loads(row['payload'])['data']['reason'], 'injected write failure')
         self.assertEqual(len(self.hub.pending_gaps), 0)
 
@@ -266,7 +270,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         packet = {'channel': 'bbo', 'data': {'coin': 'ETH', 'time': 123,
                   'bbo': [{'px': '100.01', 'sz': '123456789.25'}, {'px': '101', 'sz': '2'}]}}
         self.hub.ingest('fast', json.dumps(packet))
-        row, _ = self.store.queue.get_nowait()
+        row = self.store.queue.get_nowait()[0]
         path = self.store.spool / 'reference.sealed'
         path.write_text(json.dumps(row) + '\n')
         self.store.archive(path)
@@ -305,8 +309,31 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(client, self.hub.clients)
         self.assertEqual(self.hub.counters['slow_clients'], 1)
 
+    async def test_frame_is_broadcast_only_after_its_fsync(self):
+        frames = asyncio.Queue()
+        self.hub.clients[object()] = {'subscriptions': {('ETH', 'bbo')}, 'queue': frames}
+        self.store.start()
+        entered, release, fsync = threading.Event(), threading.Event(), os.fsync
+        def held_fsync(fd):
+            if threading.current_thread().name == 'spool':
+                entered.set()
+                release.wait(5)
+            fsync(fd)
+        with patch('storage.os.fsync', side_effect=held_fsync):
+            self.hub.ingest('fast', json.dumps({'channel': 'bbo', 'data': {'coin': 'ETH', 'time': 1,
+                            'bbo': [{'px': '100', 'sz': '1'}, {'px': '101', 'sz': '1'}]}}))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))  # WAL written, fsync pending
+            await asyncio.sleep(.2)
+            self.assertTrue(frames.empty())
+            self.assertIsNone(self.store.watermark)
+            release.set()
+            frame = json.loads(await asyncio.wait_for(frames.get(), 2))
+        self.assertEqual(frame['_hub']['event_id'], self.store.watermark)
+        self.assertEqual(self.hub.delivered, frame['_hub']['sequence'])
+
     async def test_real_local_transport_keeps_modes_and_signals_disconnect(self):
         import websockets
+        self.store.start()
         async with websockets.serve(self.hub.client, '127.0.0.1', 0) as server:
             port = server.sockets[0].getsockname()[1]
             async with websockets.connect(f'ws://127.0.0.1:{port}/ws?consumer=transport-check') as ws:

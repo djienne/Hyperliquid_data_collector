@@ -137,6 +137,7 @@ class Hub:
         self.seen = {}
         self.first_book = {}
         self.sequence = 0
+        self.delivered = 0  # last sequence fsynced and broadcast
         self.stop = asyncio.Event()
         self.requests = {}
         self.metadata_error = None
@@ -217,22 +218,29 @@ class Hub:
                 result.extend({'type': kind, 'coin': coin} for kind in CHANNELS)
         return result
 
-    def capture(self, coin, stream, packet, exchange_ms=None, historical=False, clocks=None):
+    def capture(self, coin, stream, packet, exchange_ms=None, historical=False, clocks=None, broadcast=False):
         self.sequence += 1
         now, monotonic = clocks or (time.time_ns(), time.monotonic_ns())
         row = {'event_id': f'{self.store.session}:{self.sequence}', 'session': self.store.session,
                'sequence': self.sequence, 'coin': coin, 'stream': stream,
                'exchange_ms': exchange_ms, 'received_ns': now, 'monotonic_ns': monotonic,
                'historical': historical, 'payload': json.dumps(packet, separators=(',', ':'), allow_nan=False)}
-        self.store.submit(row)
         enriched = dict(packet, _hub={k: row[k] for k in
                         ('event_id', 'session', 'sequence', 'stream', 'received_ns', 'monotonic_ns', 'historical')})
         enriched['_hub']['partition'] = str(partition(self.root, row).relative_to(self.root)).replace('\\', '/')
+        # Held as text (~5x smaller than the dict) until deliver() runs after its fsync.
+        self.store.submit(row, json.dumps(enriched, separators=(',', ':')) if broadcast else None)
         self.counters['received'] += 1
         return enriched
 
-    def broadcast(self, coin, stream, packet):
-        text = json.dumps(packet, separators=(',', ':'))
+    def deliver(self, batch):
+        # On the loop, once per fsynced WAL batch, in capture order.
+        for row, _, text in batch:
+            if text is not None:
+                self.broadcast(row['coin'], row['stream'], text)
+        self.delivered = batch[-1][0]['sequence']
+
+    def broadcast(self, coin, stream, text):
         for ws, client in list(self.clients.items()):
             if (coin, stream) not in client['subscriptions']:
                 continue
@@ -275,14 +283,13 @@ class Hub:
                     self.counters['duplicates'] += 1
                     continue
                 historical = key[0] <= self.first_book.get(coin, float('inf'))
-                event = self.capture(coin, 'trades', {'channel': channel, 'data': [trade]}, key[0], historical, clocks)
+                self.capture(coin, 'trades', {'channel': channel, 'data': [trade]}, key[0], historical, clocks, broadcast=True)
                 seen[key] = None
                 # Initial recent-trade batches are 30 trades. Durable checkpoints restore this
                 # bounded tail; readers also deduplicate by (coin,time,tid).
                 while len(seen) > TRADE_KEYS:
                     seen.popitem(last=False)
                 self.counters['historical'] += int(historical)
-                self.broadcast(coin, 'trades', event)
             return
         if channel not in ('l2Book', 'bbo', 'activeAssetCtx', 'activeSpotAssetCtx'):
             LOG.warning('Unexpected upstream channel: %s', channel)
@@ -300,9 +307,7 @@ class Hub:
                     raise ValueError('Book mode/depth mismatch')
                 if any(not all(math.isfinite(float(l[k])) and float(l[k]) > 0 for k in ('px', 'sz')) for l in levels):
                     raise ValueError('Invalid visible book level')
-        event = self.capture(coin, stream, packet, stamp, clocks=clocks)
-        self.latest[coin, stream] = event
-        self.broadcast(coin, stream, event)
+        self.latest[coin, stream] = self.capture(coin, stream, packet, stamp, clocks=clocks, broadcast=True)
 
     async def invalidate(self, mode, reason):
         self.connected[mode] = False
@@ -402,7 +407,8 @@ class Hub:
                 client['subscriptions'].add((coin, stream))
                 await ws.send(json.dumps({'channel': 'subscriptionResponse', 'data': msg}))
                 previous = self.latest.get((coin, stream))
-                if previous is not None and self.store.healthy:
+                # Not yet fsynced: deliver() will send it, since the client is already subscribed.
+                if previous is not None and self.store.healthy and previous['_hub']['sequence'] <= self.delivered:
                     await ws.send(json.dumps(previous))
         except (ValueError, KeyError, TypeError) as exc:
             await ws.close(1008, str(exc)[:120])
@@ -539,6 +545,8 @@ class Hub:
                 pass
 
     async def run(self):
+        loop = asyncio.get_running_loop()
+        self.store.on_durable = lambda batch: loop.call_soon_threadsafe(self.deliver, batch)
         await asyncio.to_thread(self.store.start)
         import hashlib
         manifest = {'schema_version': 1, 'session': self.store.session, 'config': self.config,
