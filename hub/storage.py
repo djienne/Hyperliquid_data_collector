@@ -196,11 +196,15 @@ class Store:
             handle = path.open('ab')
             while not self.stopping.is_set() or batch or not self.queue.empty():
                 try:
-                    batch.append(self.queue.get(timeout=0.1))
+                    batch.append(self.queue.get(timeout=0.05))
                 except queue.Empty:
                     pass
                 now = time.monotonic()
-                if batch and (now - synced >= 1 or self.stopping.is_set()):
+                # Frames are broadcast before this fsync (latency first), so an unclean VM kill
+                # loses at most ~50 ms of frames consumers already saw (was ~1 s). fsync on the
+                # /data bind mount costs ~1 ms, so 20/s is cheap. Zero loss would need publish-
+                # after-fsync: tried 2026-11-07, +6 ms p50 / +27 ms p99 from GIL handoffs; reverted.
+                if batch and (now - synced >= 0.05 or self.stopping.is_set()):
                     offset = handle.tell()
                     try:
                         if self.free_bytes() < self.reserve:
