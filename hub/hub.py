@@ -367,7 +367,9 @@ class Hub:
                         while self.store.healthy:
                             raw = await asyncio.wait_for(ws.recv(), 30)
                             self.ingest(mode, raw)
-                        raise OSError('Recording unhealthy')
+                        s = self.store  # name the cause so an episode can be diagnosed from the log
+                        raise OSError('Recording unhealthy: ' + (s.spool_error or s.archive_error or 'dead thread '
+                                      + ','.join(t.name for t in s.threads if not t.is_alive())))
                     tasks = [asyncio.create_task(f()) for f in (subscribe, keepalive, receive)]
                     tasks += [asyncio.create_task(self.changed[mode].wait()), asyncio.create_task(self.stop.wait())]
                     # Subscription completion isn't a session failure.
