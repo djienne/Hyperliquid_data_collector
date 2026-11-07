@@ -116,7 +116,6 @@ class Store:
         self.stopping = threading.Event()
         self.spool_error = self.archive_error = None
         self.watermark = None
-        self.on_durable = None  # called on the writer thread with each fsynced batch
         self.archive_watermark = None
         self.recovery_gaps = []
         self.rotate_seconds = rotate_seconds
@@ -139,14 +138,14 @@ class Store:
         alive = not self.started or self.stopping.is_set() or all(t.is_alive() for t in self.threads)
         return alive and not (self.spool_error or self.archive_error)
 
-    def submit(self, row, frame=None):
+    def submit(self, row):
         encoded = (json.dumps(row, separators=(',', ':'), allow_nan=False) + '\n').encode()
         with self.lock:
             if self.pending_bytes + len(encoded) > self.max_pending:
                 self.spool_error = 'Pending capture capacity exhausted; ingestion stopped'
                 raise BufferError(self.spool_error)
             self.pending_bytes += len(encoded)
-        self.queue.put((row, encoded, frame))
+        self.queue.put((row, encoded))
 
     def recover(self, publish_pending=True):
         # A .wal can be left by an unclean exit. Complete lines are recoverable;
@@ -191,23 +190,17 @@ class Store:
     def write_loop(self):
         path = self.spool / f'{time.time_ns()}-{self.session}.wal'
         handle = None
-        opened = time.monotonic()
+        opened = synced = time.monotonic()
         batch = []
         try:
             handle = path.open('ab')
             while not self.stopping.is_set() or batch or not self.queue.empty():
-                # Group commit: write and fsync everything queued, then hand it to the hub to
-                # publish (published => durable). fsync on the /data bind mount: 1.0 ms p50 /
-                # 2.0 ms p99 in the container, so delivery gains ~1-2 ms; a slow fsync slows
-                # every consumer's feed with it, by design.
                 try:
                     batch.append(self.queue.get(timeout=0.1))
-                    while True:
-                        batch.append(self.queue.get_nowait())
                 except queue.Empty:
                     pass
                 now = time.monotonic()
-                if batch:
+                if batch and (now - synced >= 1 or self.stopping.is_set()):
                     offset = handle.tell()
                     try:
                         if self.free_bytes() < self.reserve:
@@ -217,8 +210,9 @@ class Store:
                         self.watermark = batch[-1][0]['event_id']
                         with self.lock:
                             self.pending_bytes -= sum(len(item[1]) for item in batch)
-                        durable, batch = batch, []
+                        batch.clear()
                         self.spool_error = None
+                        synced = now
                     except Exception as exc:
                         self.spool_error = str(exc)
                         # Roll back a partial append before retrying the same bytes.
@@ -229,8 +223,6 @@ class Store:
                             return  # pending memory and original spool remain; health stays failed
                         time.sleep(1)
                         continue
-                    if self.on_durable:  # outside the rollback: fsynced bytes are never truncated
-                        self.on_durable(durable)
                 if now - opened >= self.rotate_seconds and not batch:
                     handle.close()
                     os.replace(path, path.with_suffix('.sealed'))
