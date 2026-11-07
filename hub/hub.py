@@ -150,6 +150,23 @@ class Hub:
         self.info_uses = deque()
         self.failed = False
         self.pending_gaps = deque()
+        self.retry_logs = {}
+
+    def _retry_warning(self, source, error):
+        # Health updates and gap recording remain unthrottled.
+        now = time.monotonic()
+        last, attempts = self.retry_logs.get(source, (None, 0))
+        attempts += 1
+        if last is None or now - last >= 300:
+            LOG.warning('%s: %r (failed attempts: %d; repeated warnings at most every 5 minutes)',
+                        source, error, attempts)
+            last = now
+        self.retry_logs[source] = (last, attempts)
+
+    def _retry_recovered(self, source):
+        previous = self.retry_logs.pop(source, None)
+        if previous is not None:
+            LOG.info('%s recovered after %d failed attempts', source, previous[1])
 
     async def public_info(self, payload):
         # Shared public-data allocation comes from the fleet policy.
@@ -361,7 +378,7 @@ class Hub:
                     if time.monotonic() - started > 60:
                         backoff = 1
             except Exception as exc:
-                LOG.warning('%s feed: %s', mode, exc)
+                self._retry_warning(f'{mode} feed', exc)
             finally:
                 for task in locals().get('tasks', []):
                     task.cancel()
@@ -476,7 +493,13 @@ class Hub:
         while not self.stop.is_set():
             try:
                 self.drain_gaps()
-                await asyncio.to_thread(atomic_json, self.root / 'health.json', self.health())
+                health = self.health()
+                for mode in ('fast', 'slow'):
+                    if (self.store.healthy and health['connected'][mode] and health['instruments'] and
+                            all(streams['l2_' + mode]['fresh'] and streams['l2_' + mode]['subscribed']
+                                for streams in health['instruments'].values())):
+                        self._retry_recovered(f'{mode} feed')
+                await asyncio.to_thread(atomic_json, self.root / 'health.json', health)
                 if self.store.healthy and time.monotonic() - sampled >= 60:
                     self.capture('_system', 'health', {'channel': 'hubHealth', 'data': self.health()})
                     sampled = time.monotonic()
@@ -530,9 +553,10 @@ class Hub:
                         self.capture(coin, 'funding', {'channel': 'funding', 'data': row}, stamp, True)
                         self.last_funding[coin] = stamp + 1
                 self.metadata_error = None
+                self._retry_recovered('Metadata/funding')
             except Exception as exc:
-                self.metadata_error = str(exc)
-                LOG.warning('Metadata/funding: %s', exc)
+                self.metadata_error = str(exc) or type(exc).__name__
+                self._retry_warning('Metadata/funding', exc)
             try:
                 await asyncio.wait_for(self.stop.wait(), 60 if self.metadata_error else 3600)
             except asyncio.TimeoutError:

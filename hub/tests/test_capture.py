@@ -198,6 +198,52 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hub.subscriptions('slow')), 2)
         self.assertEqual(len(self.hub.subscriptions('fast')), 8)
 
+    async def test_retry_warnings_are_bounded_per_source_and_reset_on_recovery(self):
+        with patch('hub.time.monotonic') as clock, patch('hub.LOG') as log:
+            clock.return_value = 0
+            self.hub._retry_warning('fast feed', OSError('DNS failure'))
+            clock.return_value = 1
+            self.hub._retry_warning('fast feed', TimeoutError())
+            self.hub._retry_warning('slow feed', OSError('DNS failure'))
+            clock.return_value = 299
+            self.hub._retry_warning('fast feed', OSError('DNS failure'))
+            self.assertEqual(log.warning.call_count, 2)
+            clock.return_value = 300
+            self.hub._retry_warning('fast feed', TimeoutError())
+            self.assertEqual(log.warning.call_count, 3)
+            self.assertIsInstance(log.warning.call_args.args[2], TimeoutError)
+            self.assertEqual(log.warning.call_args.args[3], 4)
+            self.hub._retry_recovered('fast feed')
+            log.info.assert_called_once_with('%s recovered after %d failed attempts', 'fast feed', 4)
+            self.assertIn('slow feed', self.hub.retry_logs)
+            self.hub._retry_warning('fast feed', OSError('New outage'))
+            self.assertEqual(log.warning.call_count, 4)
+
+    async def test_retry_recovery_requires_fresh_confirmed_books(self):
+        self.hub.retry_logs['fast feed'] = (0, 1)
+        self.hub.connected['fast'] = True
+        self.hub.acks.add(('ETH', 'l2_fast'))
+        async def finish_poll(seconds):
+            self.hub.stop.set()
+        with patch('hub.asyncio.sleep', side_effect=finish_poll), patch('hub.LOG') as log:
+            await self.hub.status_loop()
+            log.info.assert_not_called()  # A socket and acknowledgement alone aren't recovery.
+            self.hub.stop.clear()
+            book = {'channel': 'l2Book', 'data': {'coin': 'ETH', 'time': int(time.time() * 1000),
+                    'levels': [[{'px': '100', 'sz': '1'}], [{'px': '101', 'sz': '1'}]]}}
+            self.hub.ingest('fast', json.dumps(book))
+            await self.hub.status_loop()
+            log.info.assert_called_once_with('%s recovered after %d failed attempts', 'fast feed', 1)
+        self.assertNotIn('fast feed', self.hub.retry_logs)
+
+    async def test_empty_timeout_message_still_marks_metadata_unhealthy(self):
+        async def failed_request(payload):
+            self.hub.stop.set()
+            raise TimeoutError()
+        with patch.object(self.hub, 'public_info', side_effect=failed_request), patch('hub.LOG'):
+            await self.hub.metadata_loop()
+        self.assertEqual(self.hub.health()['metadata_error'], 'TimeoutError')
+
     async def test_overflow_gap_survives_until_storage_recovers(self):
         self.store.max_pending = 1
         await self.hub.invalidate('fast', 'injected write failure')
