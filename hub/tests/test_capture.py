@@ -119,9 +119,15 @@ class StorageTests(unittest.TestCase):
         directory = partition(self.root, row)
         publish(directory / 'a.parquet', [row])
         (directory / 'b.parquet').write_bytes(b'broken')
-        with self.assertRaises(Exception):
-            self.store.maintenance()
+        good = partition(self.root, event(2, coin='BTC', at=row['received_ns']))
+        publish(good / 'a.parquet', [event(2, coin='BTC', at=row['received_ns'])])
+        publish(good / 'b.parquet', [event(3, coin='BTC', at=row['received_ns'])])
+        self.store.maintenance()  # one bad partition must not stop the pass or flip health
         self.assertEqual(sorted(p.name for p in directory.iterdir()), ['a.parquet', 'b.parquet'])
+        self.assertEqual(len(list(good.glob('*.parquet'))), 1)
+        self.assertIn('1 partition(s) skipped', self.store.maintenance_error)
+        self.assertTrue(self.store.healthy)
+        self.assertIsNone(self.store.archive_error)
 
     def test_compaction_overlap_deduplicates_idempotently(self):
         row = event(at=time.time_ns() - 7200 * 10**9)

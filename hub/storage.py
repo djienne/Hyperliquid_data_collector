@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -23,6 +24,7 @@ SCHEMA = pa.schema([
 # every (re)subscribe (BTC/HYPE/ETH/ZEC/PAXG, measured 2026-10-09). The old 10000 cap held ~1M
 # keys three times over (~400 MB of the hub's 1 GiB) and a 32 MB checkpoint rewritten each minute.
 TRADE_KEYS = 500
+LOG = logging.getLogger('hl-hub')
 
 # Archiving builds and frees ~25k row dicts and Arrow tables a minute; glibc keeps the freed
 # pages unless asked. With ARROW_DEFAULT_MEMORY_POOL=system (compose), trimming after each
@@ -114,7 +116,7 @@ class Store:
         self.queue = queue.Queue()
         self.lock = threading.Lock()
         self.stopping = threading.Event()
-        self.spool_error = self.archive_error = None
+        self.spool_error = self.archive_error = self.maintenance_error = None
         self.watermark = None
         self.archive_watermark = None
         self.recovery_gaps = []
@@ -284,6 +286,7 @@ class Store:
 
     def maintenance(self, now=None):
         now = time.time() if now is None else now
+        failed = []
         for directory in (self.root / 'events').glob('*/*/*/*'):
             if self.stopping.is_set():
                 return
@@ -294,24 +297,32 @@ class Store:
                     self.archive(sealed)
             if not directory.is_dir():
                 continue
-            from datetime import datetime, timezone
-            hour = datetime.strptime(directory.parent.name + directory.name, '%Y-%m-%d%H').replace(tzinfo=timezone.utc).timestamp()
-            paths = sorted(directory.glob('*.parquet'))
-            if hour + 3600 < now - 90 * 86400:
-                # Only committed canonical partitions are eligible; never spool/evidence.
+            # A failure here (the sealed drain above still raises) only skips this partition until
+            # the next pass: sources are unlinked only after publish(target) succeeds and re-runs
+            # dedupe. Raising instead flipped the whole hub unhealthy until a full ~100 min walk.
+            try:
+                from datetime import datetime, timezone
+                hour = datetime.strptime(directory.parent.name + directory.name, '%Y-%m-%d%H').replace(tzinfo=timezone.utc).timestamp()
+                paths = sorted(directory.glob('*.parquet'))
+                if hour + 3600 < now - 90 * 86400:
+                    # Only committed canonical partitions are eligible; never spool/evidence.
+                    for path in paths:
+                        path.unlink()
+                    continue
+                if hour + 3600 >= now or len(paths) < 2:
+                    continue
+                rows = unique_rows([r for p in paths for r in pq.ParquetFile(p).read().to_pylist()])
+                digest = hashlib.sha256('\n'.join(r['event_id'] for r in rows).encode()).hexdigest()[:24]
+                target = directory / f'compact-{digest}.parquet'
+                publish(target, rows)
                 for path in paths:
-                    path.unlink()
-                continue
-            if hour + 3600 >= now or len(paths) < 2:
-                continue
-            rows = unique_rows([r for p in paths for r in pq.ParquetFile(p).read().to_pylist()])
-            digest = hashlib.sha256('\n'.join(r['event_id'] for r in rows).encode()).hexdigest()[:24]
-            target = directory / f'compact-{digest}.parquet'
-            publish(target, rows)
-            for path in paths:
-                if path != target:
-                    path.unlink()
-            sync_dir(str(directory))
+                    if path != target:
+                        path.unlink()
+                sync_dir(str(directory))
+            except Exception as exc:
+                failed.append(f'{directory.relative_to(self.root)}: {exc!r}')
+                LOG.warning('Compaction skipped %s', failed[-1])
+        self.maintenance_error = f'{len(failed)} partition(s) skipped; last {failed[-1]}' if failed else None
 
     def archive_loop(self):
         while not self.stopping.wait(1):
@@ -336,7 +347,8 @@ class Store:
 
     def status(self):
         return {'healthy': self.healthy, 'spool_error': self.spool_error,
-                'archive_error': self.archive_error, 'pending_bytes': self.pending_bytes,
+                'archive_error': self.archive_error, 'maintenance_error': self.maintenance_error,
+                'pending_bytes': self.pending_bytes,
                 'durable_event': self.watermark, 'published_event': self.archive_watermark,
                 'free_bytes': self.free_bytes(), 'reserve_bytes': self.reserve,
                 'started_ns': self.started_ns, 'recovery_gaps': self.recovery_gaps}
