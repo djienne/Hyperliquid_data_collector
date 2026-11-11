@@ -172,12 +172,17 @@ class Hub:
         # Shared public-data allocation comes from the fleet policy.
         weight = 2 if payload['type'] == 'l2Book' else (45 if payload['type'] == 'fundingHistory' else 20)
         budget = self.config.get('rest_weight_per_minute', 120)
+        # Background metadata/funding leaves 40 weight/min to /book, which a client waits on: the hourly funding
+        # loop alone (~99 coins x 45) otherwise holds the window for ~50 min, books wait past the 10 s handshake
+        # timeout and the paper bot's fills fail. Ponytail: 40 = 20 books/min, sized for today's demand (~16 per
+        # 2 min); if book consumers outgrow it, serve /book from the live slow-feed book cache instead.
+        limit = budget if payload['type'] == 'l2Book' else budget - 40
         while True:
             async with self.info_lock:
                 now = time.monotonic()
                 while self.info_uses and now - self.info_uses[0][0] >= 60:
                     self.info_uses.popleft()
-                if sum(cost for _, cost in self.info_uses) + weight <= budget:
+                if sum(cost for _, cost in self.info_uses) + weight <= limit:
                     self.info_uses.append((now, weight))
                     break
                 delay = max(.01, 60 - (now - self.info_uses[0][0]))

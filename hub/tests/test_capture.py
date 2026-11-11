@@ -242,6 +242,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             log.info.assert_called_once_with('%s recovered after %d failed attempts', 'fast feed', 1)
         self.assertNotIn('fast feed', self.hub.retry_logs)
 
+    async def test_book_requests_keep_a_reserve_that_background_requests_cannot_take(self):
+        self.hub.info_uses.append((time.monotonic(), 50))  # 50 + 45 fits 120, but not the background share of 80
+        with patch('hub.info', return_value={}):
+            await asyncio.wait_for(self.hub.public_info({'type': 'l2Book', 'coin': 'ETH'}), 1)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(self.hub.public_info({'type': 'fundingHistory', 'coin': 'ETH'}), .2)
+
     async def test_empty_timeout_message_still_marks_metadata_unhealthy(self):
         async def failed_request(payload):
             self.hub.stop.set()
