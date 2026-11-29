@@ -293,13 +293,12 @@ class Store:
             # An hour of compaction across the fleet must not delay new publication
             # for minutes. Drain sealed batches between individual partitions.
             if self.started:
-                for sealed in sorted(self.spool.glob('*.sealed')):
-                    self.archive(sealed)
+                self.drain()
             if not directory.is_dir():
                 continue
-            # A failure here (the sealed drain above still raises) only skips this partition until
-            # the next pass: sources are unlinked only after publish(target) succeeds and re-runs
-            # dedupe. Raising instead flipped the whole hub unhealthy until a full ~100 min walk.
+            # A failure here only skips this partition until the next pass: sources are unlinked
+            # only after publish(target) succeeds and re-runs dedupe. Raising instead flipped the
+            # whole hub unhealthy until a full ~100 min walk.
             try:
                 from datetime import datetime, timezone
                 hour = datetime.strptime(directory.parent.name + directory.name, '%Y-%m-%d%H').replace(tzinfo=timezone.utc).timestamp()
@@ -324,24 +323,44 @@ class Store:
                 LOG.warning('Compaction skipped %s', failed[-1])
         self.maintenance_error = f'{len(failed)} partition(s) skipped; last {failed[-1]}' if failed else None
 
+    def drain(self):
+        """Publish every sealed WAL; health follows the latest drain, not a whole maintenance walk.
+
+        On the Docker Desktop bind mount a just-renamed .sealed once read as missing (ENOENT 0.3 s
+        after its rename, archived normally a pass later; 2026-11-29 13:15). The error was held
+        until the ~100 min walk finished, so the hub dropped its feeds for 2 h. Such a file is
+        retried next pass; any other failure is unhealthy until a later drain succeeds."""
+        worked = False
+        for path in sorted(self.spool.glob('*.sealed')):
+            if self.stopping.is_set():
+                return worked
+            try:
+                self.archive(path)
+            except FileNotFoundError as exc:
+                if exc.filename != str(path):
+                    self.archive_error = str(exc)
+                    return worked
+                LOG.warning('Sealed spool %s unreadable; retrying next pass', path.name)
+                continue
+            except Exception as exc:
+                self.archive_error = str(exc)
+                return worked
+            worked = True
+        self.archive_error = None
+        return worked
+
     def archive_loop(self):
         while not self.stopping.wait(1):
             try:
                 if self.free_bytes() < self.reserve:
                     raise OSError('Free-space reserve reached')
-                worked = False
-                for path in sorted(self.spool.glob('*.sealed')):
-                    if self.stopping.is_set():
-                        break
-                    self.archive(path)
-                    worked = True
+                worked = self.drain()
                 if time.time() - self.last_maintenance > 300:
                     self.maintenance()
                     self.last_maintenance = time.time()
                     worked = True
                 if worked:
                     malloc_trim(0)
-                self.archive_error = None
             except Exception as exc:
                 self.archive_error = str(exc)
 

@@ -114,6 +114,40 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(len(files), 40)
         self.assertEqual(sum(pq.read_table(p).num_rows for p in files), 160)
 
+    def test_transiently_missing_sealed_file_keeps_capture_healthy(self):
+        # 2026-11-29: a just-renamed .sealed read as missing once and the hub dropped its feeds for 2 h.
+        wal = self.store.spool / 'fresh.sealed'
+        wal.write_text(json.dumps(event(at=time.time_ns())) + '\n')
+        real, calls = self.store.archive, []
+        def flaky(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise FileNotFoundError(2, 'No such file or directory', str(path))
+            real(path)
+        with patch.object(self.store, 'archive', flaky):
+            self.store.drain()
+            self.assertTrue(self.store.healthy)
+            self.assertTrue(wal.exists())
+            self.store.drain()
+        self.assertFalse(wal.exists())
+
+    def test_failed_drain_does_not_stop_maintenance_and_next_drain_clears_it(self):
+        wal = self.store.spool / 'later.sealed'
+        wal.write_text(json.dumps(event(at=time.time_ns())) + '\n')
+        old = event(2, at=time.time_ns() - 7200 * 10**9)
+        directory = partition(self.root, old)
+        publish(directory / 'a.parquet', [old])
+        publish(directory / 'b.parquet', [event(3, at=old['received_ns'])])
+        self.store.started = True
+        with patch.object(self.store, 'archive', side_effect=OSError('injected')):
+            self.store.maintenance()
+        self.assertFalse(self.store.healthy)
+        self.assertEqual(len(list(directory.glob('*.parquet'))), 1)  # the walk went on
+        self.store.drain()
+        self.assertTrue(self.store.healthy)
+        self.assertFalse(wal.exists())
+        self.store.started = False
+
     def test_corrupt_compaction_preserves_all_sources(self):
         row = event(at=time.time_ns() - 7200 * 10**9)
         directory = partition(self.root, row)
