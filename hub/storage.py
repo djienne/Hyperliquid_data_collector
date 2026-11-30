@@ -56,6 +56,12 @@ def atomic_json(path, value):
     sync_dir(str(path.parent))
 
 
+def hl_trade_key(row):
+    """Hyperliquid trade identity: (time, tid) of the single trade in a hub `trades` row."""
+    trade = json.loads(row['payload'])['data'][0]
+    return int(trade['time']), int(trade['tid'])
+
+
 def coin_key(coin):
     # Keep exact exchange identities, including spot @indices and builder namespaces.
     from urllib.parse import quote
@@ -96,8 +102,12 @@ def unique_rows(rows):
 
 
 class Store:
+    """Venue-neutral writer: one Store root per venue (the partition path has no venue level).
+    `trade_key(row) -> (time, id) | None` identifies a `trades` row for replay dedupe; the
+    default parses Hyperliquid payloads, other venue hubs pass their own (None = no dedupe)."""
     def __init__(self, root, reserve_bytes=30_000_000_000, max_pending_bytes=64 << 20,
-                 rotate_seconds=60, free_bytes=None):
+                 rotate_seconds=60, free_bytes=None, trade_key=hl_trade_key):
+        self.trade_key = trade_key
         self.root = Path(root)
         self.spool = self.root / 'spool'
         self.spool.mkdir(parents=True, exist_ok=True)
@@ -267,14 +277,16 @@ class Store:
     def remember_rows(self, rows):
         for row in rows:
             if row['stream'] == 'trades':
-                trade = json.loads(row['payload'])['data'][0]
+                key = self.trade_key(row) if self.trade_key else None
+                if key is None:
+                    continue
                 keys = self.trade_keys.setdefault(row['coin'], [])
                 # A set mirror keeps the membership test O(1) (a list scan was ~50% of the
                 # hub's CPU at the old 10000 cap, py-spy 2026-10-02).
                 seen = self.trade_seen.get(row['coin'])
                 if seen is None:  # built once per coin; setdefault would rebuild it on every row
                     seen = self.trade_seen[row['coin']] = {tuple(k) for k in keys}
-                key = (int(trade['time']), int(trade['tid']))
+                key = tuple(key)
                 if key not in seen:
                     keys.append(list(key))
                     seen.add(key)

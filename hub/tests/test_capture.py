@@ -75,6 +75,21 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(len(self.store.trade_keys['ETH']), TRADE_KEYS)
         self.assertGreater(TRADE_KEYS, 30 * 10)  # >> Hyperliquid's 30-trade replay on resubscribe
 
+    def test_other_venue_store_uses_its_own_trade_key(self):
+        # A non-Hyperliquid venue hub gets its own Store root and trade identity; a payload the
+        # Hyperliquid parser cannot read must not break it, and trade_key=None disables dedupe.
+        row = dict(event(at=time.time_ns()), payload=json.dumps({'type': 'trade', 'id': 'x7', 'ts': 5}))
+        with tempfile.TemporaryDirectory() as other:
+            venue = Store(other, reserve_bytes=0, trade_key=lambda r: (json.loads(r['payload'])['ts'], 'x7'))
+            venue.remember_rows([row, row])
+            self.assertEqual(venue.trade_keys['ETH'], [[5, 'x7']])
+            venue.close()
+        with tempfile.TemporaryDirectory() as other:
+            venue = Store(other, reserve_bytes=0, trade_key=None)
+            venue.remember_rows([row])
+            self.assertEqual(venue.trade_keys, {})
+            venue.close()
+
     def test_clean_capture_shutdown_can_leave_durable_parquet_work(self):
         self.store.started = True
         writer, publisher = Mock(), Mock()
