@@ -200,12 +200,21 @@ class Store:
         self.started = True
 
     def write_loop(self):
-        path = self.spool / f'{time.time_ns()}-{self.session}.wal'
-        handle = None
+        # Never append mode: writes go to an offset this thread tracks itself. On the Docker
+        # Desktop bind mount, an append-mode write can land early, on top of an earlier fsynced
+        # batch, while another thread keeps opening and reading the file (/events reads the
+        # active WAL); tests/stress_spool_append.py reproduces that with a bare file. The spool
+        # tears of 2026-11-21 and 2026-12-04 had this layout and happened during replays.
+        def open_wal():
+            wal = self.spool / f'{time.time_ns()}-{self.session}.wal'
+            return wal, os.open(wal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+
+        fd = None
+        offset = 0
         opened = synced = time.monotonic()
         batch = []
         try:
-            handle = path.open('ab')
+            path, fd = open_wal()
             while not self.stopping.is_set() or batch or not self.queue.empty():
                 try:
                     batch.append(self.queue.get(timeout=0.05))
@@ -217,15 +226,18 @@ class Store:
                 # /data bind mount costs ~1 ms, so 20/s is cheap. Zero loss would need publish-
                 # after-fsync: tried 2026-11-07, +6 ms p50 / +27 ms p99 from GIL handoffs; reverted.
                 if batch and (now - synced >= 0.05 or self.stopping.is_set()):
-                    offset = handle.tell()
                     try:
                         if self.free_bytes() < self.reserve:
                             raise OSError('Free-space reserve reached')
-                        handle.write(b''.join(item[1] for item in batch))
-                        handle.flush(); os.fsync(handle.fileno())
+                        data = b''.join(item[1] for item in batch)
+                        done = 0
+                        while done < len(data):
+                            done += os.pwrite(fd, data[done:], offset + done)
+                        os.fsync(fd)
+                        offset += len(data)
                         self.watermark = batch[-1][0]['event_id']
                         with self.lock:
-                            self.pending_bytes -= sum(len(item[1]) for item in batch)
+                            self.pending_bytes -= len(data)
                         batch.clear()
                         self.spool_error = None
                         synced = now
@@ -233,27 +245,28 @@ class Store:
                         self.spool_error = str(exc)
                         # Roll back a partial append before retrying the same bytes.
                         try:
-                            handle.seek(offset); handle.truncate(); handle.flush()
+                            os.ftruncate(fd, offset)
                         except Exception:
-                            handle.close()
                             return  # pending memory and original spool remain; health stays failed
                         time.sleep(1)
                         continue
                 if now - opened >= self.rotate_seconds and not batch:
-                    handle.close()
+                    os.close(fd)
+                    fd = None
                     os.replace(path, path.with_suffix('.sealed'))
                     sync_dir(str(self.spool))
-                    path = self.spool / f'{time.time_ns()}-{self.session}.wal'
-                    handle = path.open('ab')
+                    path, fd = open_wal()
+                    offset = 0
                     opened = now
-            handle.close()
+            os.close(fd)
+            fd = None
             os.replace(path, path.with_suffix('.sealed'))
             sync_dir(str(self.spool))
         except Exception as exc:
             self.spool_error = str(exc)
         finally:
-            if handle is not None:
-                handle.close()
+            if fd is not None:
+                os.close(fd)
 
     def archive(self, path):
         rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
