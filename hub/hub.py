@@ -355,6 +355,8 @@ class Hub:
                 await asyncio.sleep(1)
                 continue
             self.changed[mode].clear()
+            started = None
+            tasks = []
             try:
                 async with websockets.connect(UPSTREAM, ping_interval=None, open_timeout=10,
                                               close_timeout=5, max_queue=1024) as ws:
@@ -382,14 +384,16 @@ class Hub:
                     done, _ = await asyncio.wait(tasks[1:], return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
                         task.result()
-                    if time.monotonic() - started > 60:
-                        backoff = 1
             except Exception as exc:
                 self._retry_warning(f'{mode} feed', exc)
             finally:
-                for task in locals().get('tasks', []):
+                # A healthy multi-hour connection also ends via recv() raising
+                # on expiry. Only consecutive short failures should compound.
+                if started is not None and time.monotonic() - started > 60:
+                    backoff = 1
+                for task in tasks:
                     task.cancel()
-                await asyncio.gather(*locals().get('tasks', []), return_exceptions=True)
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await self.invalidate(mode, 'connection ended')
             await asyncio.sleep(backoff)
             backoff = min(30, backoff * 2)

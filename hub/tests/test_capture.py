@@ -253,6 +253,24 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hub.subscriptions('slow')), 2)
         self.assertEqual(len(self.hub.subscriptions('fast')), 8)
 
+    async def test_expiry_resets_reconnect_delay_but_short_failures_back_off(self):
+        delays = []
+        async def sleep(seconds):
+            if seconds == 20:  # keepalive
+                await self.hub.stop.wait()
+                return
+            delays.append(seconds)
+            if len(delays) == 4:
+                self.hub.stop.set()
+
+        with patch('hub.websockets.connect') as connect, patch('hub.time') as clock, \
+                patch('hub.asyncio.sleep', sleep), patch.object(self.hub, 'subscriptions', return_value=[]), \
+                patch.object(self.hub, 'invalidate'), patch.object(self.hub, '_retry_warning'):
+            clock.monotonic.side_effect = [0, 1, 2, 3, 4, 10804, 10805, 10806]
+            connect.return_value.__aenter__.return_value.recv.side_effect = ConnectionError('expired')
+            await self.hub.follow('fast')
+        self.assertEqual(delays, [1, 2, 1, 2])
+
     async def test_retry_warnings_are_bounded_per_source_and_reset_on_recovery(self):
         with patch('hub.time.monotonic') as clock, patch('hub.LOG') as log:
             clock.return_value = 0

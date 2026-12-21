@@ -22,7 +22,15 @@ docker compose up -d --build hub
 docker compose logs --tail 50 hub
 docker compose -f compose.hub.yml exec -T hub python verify.py --probe-seconds 35
 docker compose -f compose.hub.yml run --rm --no-deps hub-check
+docker compose run --rm --no-deps xyz-audit
 ```
+
+The offline XYZ audit writes `data/hub-checks/xyz_minutes.csv`. For each
+completed NVDA or SP500 day with over 30 flat, zero-volume minutes after
+listing, it reports their UTC timestamps and checks the local one-second
+archive or available hub trades. A matching trade contradicts the stored
+candle. An unverified minute may be quiet or missing. Treat those intervals
+as uncertain during historical analysis. The audit leaves candles untouched.
 
 Default Compose includes `compose.hub.yml`, so fleet startup starts the hub before
 consumers. Its network is `hyperliquid-market-data`; host access is restricted to

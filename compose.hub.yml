@@ -28,6 +28,21 @@ services:
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
+  # Reuse the installed archive reader's NumPy and PyArrow. No exchange access.
+  xyz-audit:
+    image: ft-avellaneda_market_making_freqtrade:2025.10
+    profiles: [tools]
+    network_mode: none
+    entrypoint: [python, -B, /app/audit_xyz.py]
+    volumes:
+      - ./hub:/app:ro
+      - ./data/xyz_ohlcv_1m:/minutes:ro
+      - ./data/hub:/data:ro
+      - ../passivbot_Hyperliquid_SP500/caches/ohlcv/hyperliquid/1s:/seconds:ro
+      - ./data/hub-checks:/checks
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
   hub-check:
     image: hyperliquid-data-hub:local
     profiles: [tools]
