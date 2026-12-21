@@ -19,11 +19,15 @@ def evidence(symbol, day, flagged):
             if row["trade_count"]:
                 traded.add(int(row["timestamp"].timestamp()) // 60)
         return "1s archive", traded
-    folder = Path("/data/events") / ("xyz%3A" + symbol) / "trades" / day
-    if not folder.is_dir():
+    root = Path("/data/events") / ("xyz%3A" + symbol) / "trades"
+    if not (root / day).is_dir():
         return "unavailable", traded
-    for hour in sorted({datetime.fromtimestamp(m*60, timezone.utc).strftime("%H") for m in flagged}):
-        for path in (folder / hour).glob("*.parquet"):
+    # Partitions are by receipt time (storage.partition). A trade late in an hour
+    # can arrive in the next one, possibly the next UTC day; filter by exchange time.
+    parts = {datetime.fromtimestamp(m*60 + lag, timezone.utc).strftime("%Y-%m-%d/%H")
+             for m in flagged for lag in (0, 120)}
+    for part in sorted(parts):
+        for path in (root / part).glob("*.parquet"):
             table = pq.ParquetFile(path).read(columns=["historical", "payload"])
             for event in table.to_pylist():
                 if not event["historical"]:
